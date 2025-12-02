@@ -1,5 +1,5 @@
-import { streamText, type ModelMessage } from "ai";
-import { openai } from "@ai-sdk/openai";
+import { streamText, tool, type ModelMessage } from "ai";
+import { anthropic } from "@ai-sdk/anthropic";
 import { getTracer } from "@lmnr-ai/lmnr";
 import { tools } from "./tools/index.ts";
 import { executeTool } from "./executeTool.ts";
@@ -9,18 +9,21 @@ import type { AgentCallbacks, ToolCallInfo } from "../types.ts";
 
 import { filterCompatibleMessages } from "./system/filterMessages.ts";
 
+const MODEL_NAME = "claude-sonnet-4-5-20250929";
+
 Laminar.initialize({
   projectApiKey: process.env.LMNR_API_KEY,
 });
 
-const MODEL_NAME = "gpt-5-mini";
+Laminar.initialize({
+    projectApiKey: process.env.LMNR_PROJECT_API_KEY
+});
 
 export async function runAgent(
   userMessage: string,
   conversationHistory: ModelMessage[],
   callbacks: AgentCallbacks,
 ): Promise<ModelMessage[]> {
-  // Filter and check if we need to compact the conversation history before starting
   const workingHistory = filterCompatibleMessages(conversationHistory);
 
   const messages: ModelMessage[] = [
@@ -33,14 +36,14 @@ export async function runAgent(
 
   while (true) {
     const result = streamText({
-      model: openai(MODEL_NAME),
+      model: anthropic(MODEL_NAME),
       messages,
       tools,
       experimental_telemetry: {
         isEnabled: true,
-        tracer: getTracer(),
-      },
-    });
+        tracer: getTracer()
+      }
+    })
 
     const toolCalls: ToolCallInfo[] = [];
     let currentText = "";
@@ -54,69 +57,43 @@ export async function runAgent(
         }
 
         if (chunk.type === "tool-call") {
-          const input = "input" in chunk ? chunk.input : {};
+          const input: any = "input" in chunk ? chunk.input : {};
+
           toolCalls.push({
             toolCallId: chunk.toolCallId,
             toolName: chunk.toolName,
-            args: input as Record<string, unknown>,
+            args: input as any,
           });
-          callbacks.onToolCallStart(chunk.toolName, input);
+
+          callbacks.onToolCallEnd(chunk.toolName, input);
         }
       }
-    } catch (error) {
-      streamError = error as Error;
-      // If we have some text, continue processing
-      // Otherwise, rethrow if it's not a "no output" error
-      if (
-        !currentText &&
-        !streamError.message.includes("No output generated")
-      ) {
+
+    } catch (e) {
+      streamError = e as Error;
+
+      if (!currentText && !streamError.message.includes("No output generated")) {
         throw streamError;
       }
-    }
 
-    fullResponse += currentText;
+      fullResponse += currentText;
 
-    // If stream errored with "no output" and we have no text, try to recover
-    if (streamError && !currentText) {
-      // Add a fallback response
-      fullResponse =
-        "I apologize, but I wasn't able to generate a response. Could you please try rephrasing your message?";
-      callbacks.onToken(fullResponse);
-      break;
-    }
+      if (streamError && !currentText) {
+        fullResponse = "There was an issue."
+        callbacks.onToken(fullResponse);
+      }
 
-    const finishReason = await result.finishReason;
+      const finishReason = await result.finishReason;
 
-    if (finishReason !== "tool-calls" || toolCalls.length === 0) {
-      const responseMessages = await result.response;
-      messages.push(...responseMessages.messages);
+      if (finishReason !== "tool-calls" || toolCalls.length === 0) {
+        const responseMessages = await result.response;
+        messages.push(...responseMessages.messages);
 
-      break;
-    }
+        for (const toolCall of toolCalls) {
 
-    const responseMessages = await result.response;
-    messages.push(...responseMessages.messages);
-
-    for (const tc of toolCalls) {
-      const result = await executeTool(tc.toolName, tc.args);
-      callbacks.onToolCallEnd(tc.toolName, result);
-
-      messages.push({
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: tc.toolCallId,
-            toolName: tc.toolName,
-            output: { type: "text", value: result },
-          },
-        ],
-      });
+        }
+      }
     }
   }
 
-  callbacks.onComplete(fullResponse);
-
-  return messages;
 }
